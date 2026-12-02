@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+mod linguistics;
 mod seed;
 
 fn main() {
