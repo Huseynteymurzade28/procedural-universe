@@ -90,7 +90,7 @@ impl Rng {
     /// Uniform integer in `[0, n)`.
     #[inline]
     pub fn below(&mut self, n: usize) -> usize {
-        ((self.next_u64() >> 32) * n as u64 >> 32) as usize
+        (((self.next_u64() >> 32) * n as u64) >> 32) as usize
     }
 
     #[inline]
@@ -163,8 +163,8 @@ impl UniversePos {
     }
 
     pub fn translate(&mut self, d: [f64; 3]) {
-        for i in 0..3 {
-            self.local[i] += d[i];
+        for (l, d) in self.local.iter_mut().zip(d) {
+            *l += d;
         }
         self.normalize();
     }

@@ -163,6 +163,7 @@ impl Audio {
             muted: AtomicBool::new(false),
         });
         let config: StreamConfig = supported.config();
+        eprintln!("audio: {} Hz, {} ch, {}", config.sample_rate, config.channels, supported.sample_format());
         let stream = match supported.sample_format() {
             SampleFormat::F32 => build::<f32>(&device, config, initial, shared.clone()),
             SampleFormat::I16 => build::<i16>(&device, config, initial, shared.clone()),

@@ -489,7 +489,7 @@ impl Renderer {
         ppm.reserve((w * h * 3) as usize);
         for y in 0..h {
             let start = (y * row) as usize;
-            for px in data[start..start + (w * 4) as usize].chunks_exact(4) {
+            for px in data[start..start + (w * 4) as usize].as_chunks::<4>().0 {
                 ppm.extend_from_slice(&px[..3]);
             }
         }
