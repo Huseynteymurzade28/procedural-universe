@@ -136,22 +136,26 @@ float ridged(vec3 p, float octaves, float gain) {
     return sum;
 }
 
-// Impact craters from a jittered 3D cell lattice.
+// Impact craters from a jittered 3D cell lattice. A crater's influence
+// (< 0.65 cells) never reaches past the nearest neighbour on each axis, so
+// only the 2x2x2 block of cells around the sample needs checking.
 float craters(vec3 p) {
     vec3 i = floor(p);
     vec3 f = p - i;
+    ivec3 o = ivec3(step(vec3(0.5), f)) - ivec3(1);
     float bowl = 0.0;
     float rims = 0.0;
-    for (int z = -1; z <= 1; z++) {
-        for (int y = -1; y <= 1; y++) {
-            for (int x = -1; x <= 1; x++) {
-                ivec3 c = ivec3(i) + ivec3(x, y, z);
+    for (int z = 0; z <= 1; z++) {
+        for (int y = 0; y <= 1; y++) {
+            for (int x = 0; x <= 1; x++) {
+                ivec3 cell = o + ivec3(x, y, z);
+                ivec3 c = ivec3(i) + cell;
                 vec3 h = hash33(c + ivec3(7919, 104729, 1299709));
                 if (h.z > 0.55) {
                     continue;
                 }
-                vec3 centre = vec3(float(x), float(y), float(z)) + 0.15 + 0.7 * h;
-                float r = 0.25 + 0.3 * h.x;
+                vec3 centre = vec3(cell) + 0.15 + 0.7 * h;
+                float r = 0.2 + 0.2 * h.x;
                 float d = length(centre - f) / r;
                 if (d < 1.6) {
                     float fade = 1.0 - smoothstep(1.2, 1.6, d);
@@ -250,7 +254,7 @@ float marchTerrain(vec3 ro, vec3 rd, float t0, float t1, float pixAngle) {
             return t;
         }
         dPrev = d;
-        t += max(d * 0.6, eps * 0.5);
+        t += max(d * (d > ampR ? 0.9 : 0.6), eps * 0.5);
     }
     return dPrev < ampR * 0.02 && t <= t1 ? t : -1.0;
 }
@@ -259,13 +263,13 @@ float terrainShadow(vec3 p, vec3 L, float pixAngle) {
     float ampR = terrainAmp();
     float res = 1.0;
     float t = ampR * 0.01;
-    for (int i = 0; i < 28; i++) {
-        float d = sdTerrain(p + L * t, 5.0);
+    for (int i = 0; i < 18; i++) {
+        float d = sdTerrain(p + L * t, 4.0);
         res = min(res, 10.0 * d / t);
         if (res < 0.01) {
             break;
         }
-        t += clamp(d, ampR * 0.02, ampR * 0.6);
+        t += clamp(d, ampR * 0.04, ampR * 0.8);
         if (t > ampR * 8.0) {
             break;
         }
@@ -391,7 +395,11 @@ vec3 shadeLand(vec3 p, vec3 rd, vec3 L, vec3 sun, float pixAngle, float t) {
     c = mix(c, u_snow.rgb, snow);
 
     float ndl = max(dot(nrm, L), 0.0);
-    float shadow = ndl > 0.0 ? terrainShadow(p + up * terrainAmp() * 0.002, L, pixAngle) : 0.0;
+    // Self-shadowing only matters (and is only affordable) up close.
+    float shadowFade = smoothstep(planetRadius() * 0.5, planetRadius() * 0.25, t);
+    float shadow = ndl > 0.0
+        ? (shadowFade > 0.0 ? mix(1.0, terrainShadow(p + up * terrainAmp() * 0.002, L, pixAngle), shadowFade) : 1.0)
+        : 0.0;
     if (u_misc.x > 0.0) {
         shadow *= 1.0 - 0.6 * cloudDensity(normalize(up + L * 0.02));
     }
@@ -474,12 +482,12 @@ vec3 starfield(vec3 rd, float pixAngle) {
         vec3 p = rd * scale;
         ivec3 c = ivec3(floor(p));
         vec3 h = hash33(c + ivec3(layer * 977 + int(u_space.x * 1000.0), 0, 0));
-        if (h.x < 0.22) {
+        if (h.x < 0.022) {
             vec3 h2 = hash33(c + ivec3(13, 71, 29));
             vec3 sp = normalize(vec3(c) + 0.2 + 0.6 * h2);
             float ang = length(rd - sp);
             float size = pixAngle * (0.7 + h.y * 0.8);
-            float b = exp(-(ang * ang) / (size * size)) * pow(h.z, 3.0) * 3.0;
+            float b = exp(-(ang * ang) / (size * size)) * (0.05 + pow(h.z, 6.0) * 2.0);
             vec3 tint = mix(vec3(1.0, 0.75, 0.55), vec3(0.65, 0.8, 1.0), h.y);
             col += tint * b;
         }
@@ -492,8 +500,8 @@ vec3 nebula(vec3 rd) {
     vec3 gp = normalize(vec3(sin(a), 1.2, cos(a)));
     float band = exp(-pow(dot(rd, gp) * 3.0, 2.0));
     vec3 q = rd * 2.2 + vec3(u_space.x, u_space.y, u_space.x + u_space.y) * 37.0;
-    float n1 = fbm(q, 5.0, 0.55) * 0.5 + 0.5;
-    float n2 = fbm(q * 2.1 + n1 * 1.5, 4.0, 0.5) * 0.5 + 0.5;
+    float n1 = fbm(q, 4.0, 0.55) * 0.5 + 0.5;
+    float n2 = fbm(q * 2.1 + n1 * 1.5, 3.0, 0.5) * 0.5 + 0.5;
     vec3 c1 = hueColor(u_space.x);
     vec3 c2 = hueColor(u_space.y);
     vec3 neb = mix(c1, c2, n2) * pow(n1, 3.0) * 0.06;
@@ -514,7 +522,7 @@ void main() {
     vec3 rd = normalize(u_fwd.xyz + (uv.x * u_right.xyz + uv.y * u_up.xyz) * 2.0 * tanH);
     float pixAngle = 2.0 * tanH / res.y;
 
-    vec3 col = nebula(rd) + starfield(rd, pixAngle);
+    vec3 col = vec3(0.0);
     float tHit = 1e30;
 
     // --- distant bodies (stars glow, planets are lit discs) ---------------
@@ -618,6 +626,11 @@ void main() {
             float t1 = min(ta.y, tHit);
             atmosphere(ro, rd, t0, t1, L, sun, inscatter, trans);
         }
+    }
+
+    if (tHit > 1e29) {
+        // Background only where nothing opaque was hit.
+        col = nebula(rd) + starfield(rd, pixAngle);
     }
 
     vec3 outCol;

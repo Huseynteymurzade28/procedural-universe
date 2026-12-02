@@ -118,21 +118,27 @@ fn ridged(mut p: V3, octaves: f32, gain: f32) -> f32 {
 fn craters(p: V3) -> f32 {
     let i = p.map(f32::floor);
     let f = [p[0] - i[0], p[1] - i[1], p[2] - i[2]];
+    let o = f.map(|f| if f >= 0.5 { 0 } else { -1 });
     let (mut bowl, mut rims) = (0.0f32, 0.0f32);
-    for z in -1..=1 {
-        for y in -1..=1 {
-            for x in -1..=1 {
-                let c = [i[0] as i32 + x + 7919, i[1] as i32 + y + 104_729, i[2] as i32 + z + 1_299_709];
+    for z in 0..=1 {
+        for y in 0..=1 {
+            for x in 0..=1 {
+                let cell = [o[0] + x, o[1] + y, o[2] + z];
+                let c = [
+                    i[0] as i32 + cell[0] + 7919,
+                    i[1] as i32 + cell[1] + 104_729,
+                    i[2] as i32 + cell[2] + 1_299_709,
+                ];
                 let h = hash33(c);
                 if h[2] > 0.55 {
                     continue;
                 }
                 let centre = [
-                    x as f32 + 0.15 + 0.7 * h[0],
-                    y as f32 + 0.15 + 0.7 * h[1],
-                    z as f32 + 0.15 + 0.7 * h[2],
+                    cell[0] as f32 + 0.15 + 0.7 * h[0],
+                    cell[1] as f32 + 0.15 + 0.7 * h[1],
+                    cell[2] as f32 + 0.15 + 0.7 * h[2],
                 ];
-                let r = 0.25 + 0.3 * h[0];
+                let r = 0.2 + 0.2 * h[0];
                 let dv = [centre[0] - f[0], centre[1] - f[1], centre[2] - f[2]];
                 let d = dot(dv, dv).sqrt() / r;
                 if d < 1.6 {

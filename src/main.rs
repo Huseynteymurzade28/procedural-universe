@@ -166,10 +166,16 @@ struct State {
     transmission: Option<Transmission>,
     altitude: f64,
     speed: f64,
+    /// Dynamic resolution: adjust the internal render scale to hold ~60 FPS.
+    auto_scale: bool,
+    scale_timer: f64,
+    /// Highest scale known to hold the frame rate (vsync hides headroom, so
+    /// the scaler probes upward carefully and remembers where it failed).
+    scale_ceiling: f32,
 }
 
 impl State {
-    fn new(renderer: Renderer, audio: Option<Audio>, seed: u64) -> Self {
+    fn new(renderer: Renderer, audio: Option<Audio>, seed: u64, auto_scale: bool) -> Self {
         let mut s = State {
             renderer,
             audio,
@@ -188,6 +194,9 @@ impl State {
             transmission: None,
             altitude: 0.0,
             speed: 0.0,
+            auto_scale,
+            scale_timer: 0.0,
+            scale_ceiling: 1.0,
         };
         let home = StarSystem::generate(seed, Sector::default()).expect("origin sector always has a system");
         s.arrive_at(&home, 0);
@@ -239,6 +248,7 @@ impl State {
         let dt = (now - self.last_frame).as_secs_f64().clamp(1e-4, 0.1);
         self.last_frame = now;
         self.fps += (1.0 / dt as f32 - self.fps) * 0.05;
+        self.adapt_resolution(dt);
 
         let env = Neighbourhood::scan(self.seed, &self.camera.pos);
         self.fly(dt, &env);
@@ -248,6 +258,22 @@ impl State {
         let uniforms = self.uniforms(&env);
         let time = self.time();
         self.renderer.render(&uniforms, &self.hud, time);
+    }
+
+    fn adapt_resolution(&mut self, dt: f64) {
+        self.scale_timer += dt;
+        if !self.auto_scale || self.scale_timer < 0.75 {
+            return;
+        }
+        self.scale_timer = 0.0;
+        let s = self.renderer.render_scale();
+        self.scale_ceiling = (self.scale_ceiling + 0.004).min(1.0);
+        if self.fps < 54.0 {
+            self.scale_ceiling = s * 0.97;
+            self.renderer.set_render_scale(s * 0.9);
+        } else if self.fps > 58.5 && s * 1.04 < self.scale_ceiling {
+            self.renderer.set_render_scale(s * 1.04);
+        }
     }
 
     fn fly(&mut self, dt: f64, env: &Neighbourhood) {
@@ -379,11 +405,12 @@ impl State {
         lines.push(format!("ALT {:.0}  SPEED {:.0} u/s", self.altitude, self.speed));
         let (iw, ih) = self.renderer.internal_size();
         lines.push(format!(
-            "{:.0} FPS  RENDER {}x{} ({:.0}%){}",
+            "{:.0} FPS  RENDER {}x{} ({:.0}% {}){}",
             self.fps,
             iw,
             ih,
             self.renderer.render_scale() * 100.0,
+            if self.auto_scale { "AUTO" } else { "MANUAL" },
             if self.audio.is_none() { "  NO AUDIO" } else { "" }
         ));
         self.hud.panels[0].lines = lines;
@@ -511,10 +538,12 @@ impl State {
                 }
             }
             KeyCode::BracketLeft => {
+                self.auto_scale = false;
                 let s = self.renderer.render_scale() - 0.125;
                 self.renderer.set_render_scale(s);
             }
             KeyCode::BracketRight => {
+                self.auto_scale = false;
                 let s = self.renderer.render_scale() + 0.125;
                 self.renderer.set_render_scale(s);
             }
@@ -585,7 +614,7 @@ impl ApplicationHandler for App {
         } else {
             None
         };
-        let state = State::new(renderer, audio, seed);
+        let state = State::new(renderer, audio, seed, self.options.scale.is_none());
         window.request_redraw();
         self.state = Some(state);
     }
