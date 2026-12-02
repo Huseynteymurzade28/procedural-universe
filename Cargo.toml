@@ -8,7 +8,7 @@ license = "MIT"
 [dependencies]
 winit = "0.30"
 wgpu = { version = "30", features = ["glsl"] }
-bytemuck = { version = "1", features = ["derive"] }
+bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
 cpal = "0.18"
 pollster = "1"
 

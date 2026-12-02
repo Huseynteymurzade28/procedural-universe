@@ -182,18 +182,6 @@ impl UniversePos {
             ds[2] * SECTOR_SIZE + (other.local[2] - self.local[2]),
         ]
     }
-
-    /// Human-readable galactic coordinate.
-    pub fn describe(&self) -> String {
-        format!(
-            "{:+}:{:+}:{:+} / {:.0} {:.0} {:.0}",
-            self.sector.x, self.sector.y, self.sector.z, self.local[0], self.local[1], self.local[2]
-        )
-    }
-}
-
-pub fn length(v: [f64; 3]) -> f64 {
-    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
 }
 
 // ---------------------------------------------------------------------------
@@ -233,7 +221,6 @@ impl PlanetClass {
 
 #[derive(Clone, Debug)]
 pub struct Star {
-    pub seed: u64,
     pub pos: UniversePos,
     pub radius: f64,
     pub temperature_k: f32,
@@ -328,7 +315,6 @@ impl StarSystem {
         let luminosity =
             ((star_radius / 3000.0).powi(2) * (temperature_k as f64 / 5778.0).powi(4)) as f32;
         let star = Star {
-            seed: srng.next_u64(),
             pos: UniversePos::new(sector, star_local),
             radius: star_radius,
             temperature_k,

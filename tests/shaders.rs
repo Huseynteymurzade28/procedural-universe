@@ -22,3 +22,13 @@ fn universe_frag_compiles() {
     };
     validate(&module, "universe.frag");
 }
+
+#[test]
+fn composite_wgsl_compiles() {
+    let src = include_str!("../shaders/composite.wgsl");
+    let module = match naga::front::wgsl::parse_str(src) {
+        Ok(m) => m,
+        Err(e) => panic!("{}", e.emit_to_string(src)),
+    };
+    validate(&module, "composite.wgsl");
+}
