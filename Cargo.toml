@@ -1,0 +1,26 @@
+[package]
+name = "procedural-universe"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-asset deterministic procedural universe & demoscene engine"
+license = "MIT"
+
+[dependencies]
+winit = "0.30"
+wgpu = { version = "30", features = ["glsl"] }
+bytemuck = { version = "1", features = ["derive"] }
+cpal = "0.18"
+pollster = "1"
+
+# Demoscene size-optimised release build.
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Speed-optimised alternative: `cargo build --profile fast`
+[profile.fast]
+inherits = "release"
+opt-level = 3
