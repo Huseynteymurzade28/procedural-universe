@@ -87,6 +87,12 @@ fn fs_composite(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             continue;
         }
         let local = (px - p.rect.xy) / p.rect.z;
+        // Soft dark backdrop behind the panel keeps text legible on bright skies.
+        let size = vec2<f32>(f32(p.info.y) * CELL_W, f32(p.info.z) * CELL_H);
+        let pad = 4.0;
+        let outside = max(max(-pad - local, local - size - vec2<f32>(pad - 2.0)), vec2<f32>(0.0));
+        let backdrop = 1.0 - smoothstep(0.0, 3.0, length(outside));
+        col *= 1.0 - backdrop * p.rect.w * 0.4;
         let fg = glyph_bit(p, local);
         let shadow = glyph_bit(p, local - vec2<f32>(1.0, 1.0)) * (1.0 - fg);
         col = mix(col, col * 0.15, shadow * p.rect.w * 0.8);

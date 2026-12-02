@@ -552,7 +552,7 @@ fn create_hdr(device: &wgpu::Device, (w, h): (u32, u32)) -> wgpu::TextureView {
         .create_view(&wgpu::TextureViewDescriptor::default())
 }
 
-/// Upload the seeded noise lattice as a 3D texture (generated in memory).
+/// Upload the seeded gradient lattice as a 3D texture (generated in memory).
 fn create_noise_volume(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
     let n = terrain::NOISE_SIZE as u32;
     let size = wgpu::Extent3d { width: n, height: n, depth_or_array_layers: n };
@@ -562,7 +562,7 @@ fn create_noise_volume(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Text
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D3,
-        format: wgpu::TextureFormat::R8Unorm,
+        format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
@@ -574,7 +574,7 @@ fn create_noise_volume(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Text
             aspect: wgpu::TextureAspect::All,
         },
         terrain::noise_table(),
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(n), rows_per_image: Some(n) },
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(n * 4), rows_per_image: Some(n) },
         size,
     );
     texture.create_view(&wgpu::TextureViewDescriptor::default())

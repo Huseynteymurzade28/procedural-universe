@@ -448,7 +448,7 @@ impl Planet {
             _ => rng.rangef(0.35, 0.9),
         };
         let rayleigh = mix3(earth, tint, alien);
-        let mie = rng.rangef(0.05, 0.3) * if class == PlanetClass::Desert { 2.5 } else { 1.0 };
+        let mie = rng.rangef(0.05, 0.3) * if class == PlanetClass::Desert { 1.6 } else { 1.0 };
 
         // Vegetation absorbs the star's peak emission: hue opposes star colour.
         let star_hue = rgb_hue(star.color);

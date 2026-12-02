@@ -232,8 +232,13 @@ impl State {
         let dir = norm(add(mul(to_star, 0.55), add(mul(side, 0.8), [0.0, 0.25, 0.0])));
         let mut pos = planet.pos;
         pos.translate(mul(dir, planet.radius * self.orbit));
-        let up = norm(cross(side, dir));
-        let fwd = norm(sub(mul(dir, -1.0), mul(side, 0.25)));
+        let (fwd, up) = if self.orbit < 1.3 {
+            // Low arrival: skim the surface looking toward the horizon.
+            let tangent = norm(cross(dir, side));
+            (norm(sub(tangent, mul(dir, 0.12))), dir)
+        } else {
+            (norm(sub(mul(dir, -1.0), mul(side, 0.25))), norm(cross(side, dir)))
+        };
         self.camera = Camera::new(pos, Quat::look(fwd, up));
     }
 
@@ -278,16 +283,27 @@ impl State {
         let uniforms = self.uniforms(&env);
         let time = self.time();
         self.renderer.render(&uniforms, &self.hud, time);
+        self.maybe_capture(event_loop);
+    }
 
-        if let Some((path, at)) = &self.capture {
-            if time >= *at {
-                match self.renderer.capture(&uniforms, &self.hud, time, std::path::Path::new(path)) {
-                    Ok(()) => eprintln!("saved {path} ({:.0} fps)", self.fps),
-                    Err(e) => eprintln!("capture failed: {e}"),
-                }
-                event_loop.exit();
-            }
+    /// `--capture`: render offscreen and quit. Also called from the idle hook,
+    /// because a hidden window may never receive redraw events.
+    fn maybe_capture(&mut self, event_loop: &ActiveEventLoop) {
+        let time = self.time();
+        let Some((path, at)) = self.capture.clone() else { return };
+        if time < at {
+            return;
         }
+        let env = Neighbourhood::scan(self.seed, &self.camera.pos);
+        self.update_world_feedback(&env);
+        self.update_hud(&env);
+        let uniforms = self.uniforms(&env);
+        match self.renderer.capture(&uniforms, &self.hud, time, std::path::Path::new(&path)) {
+            Ok(()) => eprintln!("saved {path} ({:.0} fps)", self.fps),
+            Err(e) => eprintln!("capture failed: {e}"),
+        }
+        self.capture = None;
+        event_loop.exit();
     }
 
     fn screenshot(&mut self, env_time: f32) {
@@ -515,7 +531,7 @@ impl State {
                 Some(p) => s.luminosity / (len(p.pos.delta_to(&s.pos)) as f32 / 25_000.0).powi(2),
                 None => 1.0,
             };
-            u.star_color = [s.color[0], s.color[1], s.color[2], (3.2 * flux.powf(0.3)).clamp(1.5, 7.0)];
+            u.star_color = [s.color[0], s.color[1], s.color[2], (2.6 * flux.powf(0.12)).clamp(1.8, 3.6)];
         } else {
             u.star = [0.0, 1e9, 0.0, 1.0];
         }
@@ -696,6 +712,12 @@ impl ApplicationHandler for App {
                 state.renderer.window().request_redraw();
             }
             _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(state) = self.state.as_mut() {
+            state.maybe_capture(event_loop);
         }
     }
 

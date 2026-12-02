@@ -40,7 +40,7 @@ layout(set = 0, binding = 0) uniform Globals {
 layout(set = 0, binding = 1) uniform texture3D u_noise_tex;
 layout(set = 0, binding = 2) uniform sampler u_noise_smp;
 
-#define NOISE_SIZE 64.0
+#define NOISE_MASK 63
 #define PI 3.14159265
 #define CLASS_ARCTIC 3.0
 #define CLASS_VOLCANIC 4.0
@@ -67,16 +67,31 @@ vec3 hash33(ivec3 c) {
     return vec3(h >> uvec3(8u)) * (1.0 / 16777216.0);
 }
 
-// Value noise from a small seeded 3D lattice texture (generated at startup,
-// never loaded from disk). The fractional coordinate is smoothed before the
-// hardware trilinear fetch, giving C1-continuous noise from one texture read
-// instead of eight hashed lattice corners. Range roughly [-1, 1].
+// Gradient (Perlin) noise. Lattice gradients come from a small seeded 3D
+// texture generated at startup (never loaded from disk), replacing eight
+// integer hashes per sample with eight cached texel fetches. Range ~[-1, 1].
+vec3 latticeGrad(ivec3 c) {
+    return texelFetch(sampler3D(u_noise_tex, u_noise_smp), c & ivec3(NOISE_MASK), 0).rgb * 2.0 - 1.0;
+}
+
 float noise3(vec3 p) {
     vec3 i = floor(p);
     vec3 f = p - i;
-    f = f * f * (3.0 - 2.0 * f);
-    vec3 uv = (i + f + 0.5) * (1.0 / NOISE_SIZE);
-    return textureLod(sampler3D(u_noise_tex, u_noise_smp), uv, 0.0).r * 2.0 - 1.0;
+    vec3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    ivec3 c = ivec3(i);
+    float n000 = dot(latticeGrad(c), f);
+    float n100 = dot(latticeGrad(c + ivec3(1, 0, 0)), f - vec3(1.0, 0.0, 0.0));
+    float n010 = dot(latticeGrad(c + ivec3(0, 1, 0)), f - vec3(0.0, 1.0, 0.0));
+    float n110 = dot(latticeGrad(c + ivec3(1, 1, 0)), f - vec3(1.0, 1.0, 0.0));
+    float n001 = dot(latticeGrad(c + ivec3(0, 0, 1)), f - vec3(0.0, 0.0, 1.0));
+    float n101 = dot(latticeGrad(c + ivec3(1, 0, 1)), f - vec3(1.0, 0.0, 1.0));
+    float n011 = dot(latticeGrad(c + ivec3(0, 1, 1)), f - vec3(0.0, 1.0, 1.0));
+    float n111 = dot(latticeGrad(c + ivec3(1, 1, 1)), f - vec3(1.0, 1.0, 1.0));
+    float x00 = mix(n000, n100, u.x);
+    float x10 = mix(n010, n110, u.x);
+    float x01 = mix(n001, n101, u.x);
+    float x11 = mix(n011, n111, u.x);
+    return mix(mix(x00, x10, u.y), mix(x01, x11, u.y), u.z) * 1.6;
 }
 
 // Octave rotation breaks up lattice-aligned artifacts.
@@ -117,8 +132,12 @@ float ridged(vec3 p, float octaves, float gain) {
             break;
         }
         float w = clamp(octaves - fi, 0.0, 1.0);
-        float n = 1.0 - abs(noise3(p));
-        n = n * n;
+        float v = noise3(p);
+        // Hybrid multifractal: ridged crests for the large forms, plain fBm
+        // for fine octaves (fine ridges read as a scratchy crest network).
+        float r = 1.0 - sqrt(v * v + 0.02);
+        r = r * r;
+        float n = mix(r, 0.45 + 0.35 * v, smoothstep(2.5, 4.5, fi));
         sum += n * amp * prev * w;
         prev = clamp(n * 1.6, 0.0, 1.0);
         amp *= gain;
@@ -195,7 +214,7 @@ float planetClass() { return u_noise.w; }
 // Octaves needed so the finest detail is about two pixels wide at distance t.
 float lodOctaves(float t, float pixAngle) {
     float pix = max(t * pixAngle, 1e-4);
-    float o = log2(planetRadius() / (5.0 * 2.0 * pix)) + u_quality.x;
+    float o = log2(planetRadius() / (5.0 * 3.5 * pix)) + u_quality.x;
     return clamp(o, 2.0, 13.0);
 }
 
@@ -333,7 +352,7 @@ void atmosphere(vec3 ro, vec3 rd, float t0, float t1, vec3 L, vec3 sun,
     float g = 0.76;
     float phaseM = 3.0 / (8.0 * PI) * ((1.0 - g * g) * (1.0 + mu * mu)) /
                    ((2.0 + g * g) * pow(1.0 + g * g - 2.0 * g * mu, 1.5));
-    inscatter = sun * (sumR * bR * phaseR + sumM * bM * phaseM) * 12.0;
+    inscatter = sun * (sumR * bR * phaseR + sumM * bM * phaseM) * 5.0;
     trans = exp(-(odR + odM * 1.1));
 }
 
@@ -375,7 +394,7 @@ vec3 shadeLand(vec3 p, vec3 rd, vec3 L, vec3 sun, float pixAngle, float t) {
     float slope = dot(nrm, up);
     float klass = planetClass();
 
-    float band = noise3(up * 60.0 + h * 8.0) * 0.5 + noise3(up * 400.0) * 0.15;
+    float band = noise3(up * 60.0 + h * 3.0) * 0.5 + noise3(up * 400.0) * 0.1 * smoothstep(planetRadius() * 0.06, planetRadius() * 0.01, t);
     float sea = hasOcean() ? u_terrain.y : -1.2;
     vec3 c = u_strata[1].rgb;
     c = mix(u_strata[0].rgb, c, smoothstep(sea + 0.02, sea + 0.09, h + band * 0.03));
@@ -383,7 +402,7 @@ vec3 shadeLand(vec3 p, vec3 rd, vec3 L, vec3 sun, float pixAngle, float t) {
     c = mix(c, u_strata[3].rgb, smoothstep(0.55, 0.9, h + band * 0.18));
     vec3 rock = mix(u_strata[2].rgb, u_strata[3].rgb, 0.5 + 0.5 * band) * 0.8;
     c = mix(c, rock, smoothstep(0.86, 0.62, slope));
-    c *= 0.85 + 0.3 * band;
+    c *= 0.9 + 0.2 * band;
 
     float lat = abs(up.y);
     float snow = smoothstep(u_shape.w, u_shape.w + 0.06, lat + max(h, 0.0) * 0.32 + band * 0.04);
@@ -410,7 +429,7 @@ vec3 shadeLand(vec3 p, vec3 rd, vec3 L, vec3 sun, float pixAngle, float t) {
     // Volcanic worlds glow through cracks in their crust.
     if (klass == CLASS_VOLCANIC) {
         float crack = 1.0 - abs(noise3(up * 90.0 + u_noise.xyz));
-        crack = smoothstep(0.93, 0.99, crack) * smoothstep(0.6, 0.1, h);
+        crack = smoothstep(0.955, 0.995, crack) * smoothstep(0.6, 0.1, h);
         col += u_ocean.rgb * crack * 3.0;
     }
     return col;
@@ -455,9 +474,15 @@ vec3 shadeOcean(vec3 p, vec3 rd, vec3 L, vec3 sun, float t) {
     vec3 shallow = mix(u_ocean.rgb * 1.4, u_strata[0].rgb, 0.25);
     vec3 water = mix(shallow, deep, smoothstep(0.0, 0.35, depth));
     vec3 body = water * (sunLight * max(dot(up, L), 0.0) * 0.6 + amb);
-    vec3 refl = (u_rayleigh.rgb * min(u_terrain.w, 1.0) * 0.12 + 0.01) * sun * max(dot(up, L) + 0.2, 0.0);
+    // Reflected sky: zenith tint from Rayleigh colour, whiter toward horizon.
+    vec3 rr = reflect(rd, nrm);
+    float elev = clamp(dot(rr, up), 0.0, 1.0);
+    vec3 zenith = u_rayleigh.rgb / max(max(u_rayleigh.r, u_rayleigh.g), u_rayleigh.b);
+    vec3 skyRefl = mix(vec3(0.8) + zenith * 0.2, zenith * 0.6, sqrt(elev));
+    float day = clamp(dot(up, L) * 2.0 + 0.3, 0.0, 1.0);
+    vec3 refl = skyRefl * sun * day * 0.12 * min(u_terrain.w + 0.2, 1.0);
     vec3 hv = normalize(L - rd);
-    float spec = pow(max(dot(nrm, hv), 0.0), 220.0) * 6.0;
+    float spec = pow(max(dot(nrm, hv), 0.0), 300.0) * 3.0;
     vec3 col = mix(body, refl, fresnel) + sunLight * spec;
     col += u_ocean.rgb * u_misc.y * 0.6; // faint chemical glow (toxic seas)
     return col;
@@ -614,7 +639,8 @@ void main() {
                     vec3 cl = sun * sunTransmittance(length(cp), dot(cn, L)) *
                               (max(dot(cn, L), 0.0) * 0.9 + 0.05) + skyAmbient(cn, L, sun) * 2.0;
                     float fade = smoothstep(0.0, 0.12, abs(dot(rd, cn)));
-                    col = mix(col, cl * 0.9, dens * 0.92 * fade);
+                    vec3 albedo = mix(vec3(1.0), u_snow.rgb, 0.7);
+                    col = mix(col, cl * albedo * 0.9, dens * 0.92 * fade);
                 }
             }
 
@@ -624,10 +650,12 @@ void main() {
         }
     }
 
+    // Daylight washes out the stars.
+    float skyGlow = dot(inscatter, vec3(0.333));
     if (tHit > 1e29) {
-        // Background only where nothing opaque was hit.
-        col = nebula(rd) + starfield(rd, pixAngle);
+        col = (nebula(rd) + starfield(rd, pixAngle)) * exp(-skyGlow * 12.0);
     }
+    glow *= exp(-skyGlow * 6.0);
 
     vec3 outCol;
     if (planetHit) {

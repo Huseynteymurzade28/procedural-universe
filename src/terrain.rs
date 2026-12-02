@@ -1,7 +1,7 @@
 //! CPU mirror of the shader's terrain height function (`heightAt` in
 //! `shaders/universe.frag`). Used for altitude readout, speed scaling and
-//! ground collision. Noise reads the same lattice the GPU samples and the
-//! crater hash is bit-identical to the shader's.
+//! ground collision. Noise reads the same gradient lattice the GPU samples
+//! and the crater hash is bit-identical to the shader's.
 
 use std::sync::OnceLock;
 
@@ -64,35 +64,45 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
 pub const NOISE_SIZE: usize = 64;
 const NOISE_SEED: u64 = 0x0153_EED0_F0A1_5E00;
 
-/// The seeded lattice values (one byte per cell). Uploaded to the GPU as an
-/// R8 3D texture; sampled identically here.
+/// Seeded lattice gradients, RGBA8 per cell (A unused). Uploaded to the GPU
+/// as a 3D texture and read identically here.
 pub fn noise_table() -> &'static [u8] {
     static TABLE: OnceLock<Vec<u8>> = OnceLock::new();
     TABLE.get_or_init(|| {
         let mut rng = Rng::new(NOISE_SEED);
-        (0..NOISE_SIZE * NOISE_SIZE * NOISE_SIZE).map(|_| (rng.next_u64() >> 56) as u8).collect()
+        let n = NOISE_SIZE * NOISE_SIZE * NOISE_SIZE;
+        let mut out = Vec::with_capacity(n * 4);
+        for _ in 0..n {
+            let h = rng.next_u64();
+            out.extend_from_slice(&[(h >> 56) as u8, (h >> 48) as u8, (h >> 40) as u8, 255]);
+        }
+        out
     })
 }
 
 #[inline]
-fn lattice(t: &[u8], x: i32, y: i32, z: i32) -> f32 {
+fn lattice_grad(t: &[u8], c: [i32; 3]) -> V3 {
     let m = NOISE_SIZE as i32 - 1;
-    let i = ((z & m) as usize * NOISE_SIZE + (y & m) as usize) * NOISE_SIZE + (x & m) as usize;
-    t[i] as f32 / 255.0
+    let i = (((c[2] & m) as usize * NOISE_SIZE + (c[1] & m) as usize) * NOISE_SIZE + (c[0] & m) as usize) * 4;
+    [t[i] as f32 / 255.0 * 2.0 - 1.0, t[i + 1] as f32 / 255.0 * 2.0 - 1.0, t[i + 2] as f32 / 255.0 * 2.0 - 1.0]
 }
 
-/// Mirror of `noise3` in the shader: smoothed trilinear value noise.
+/// Mirror of `noise3` in the shader: Perlin gradient noise, quintic fade.
 fn noise3(p: V3) -> f32 {
     let t = noise_table();
     let i = p.map(f32::floor);
-    let f = [p[0] - i[0], p[1] - i[1], p[2] - i[2]].map(|f| f * f * (3.0 - 2.0 * f));
+    let f = [p[0] - i[0], p[1] - i[1], p[2] - i[2]];
+    let u = f.map(|f| f * f * f * (f * (f * 6.0 - 15.0) + 10.0));
     let c = [i[0] as i32, i[1] as i32, i[2] as i32];
-    let v = |dx: i32, dy: i32, dz: i32| lattice(t, c[0] + dx, c[1] + dy, c[2] + dz);
-    let x00 = mix(v(0, 0, 0), v(1, 0, 0), f[0]);
-    let x10 = mix(v(0, 1, 0), v(1, 1, 0), f[0]);
-    let x01 = mix(v(0, 0, 1), v(1, 0, 1), f[0]);
-    let x11 = mix(v(0, 1, 1), v(1, 1, 1), f[0]);
-    mix(mix(x00, x10, f[1]), mix(x01, x11, f[1]), f[2]) * 2.0 - 1.0
+    let corner = |dx: i32, dy: i32, dz: i32| {
+        let g = lattice_grad(t, [c[0] + dx, c[1] + dy, c[2] + dz]);
+        dot(g, [f[0] - dx as f32, f[1] - dy as f32, f[2] - dz as f32])
+    };
+    let x00 = mix(corner(0, 0, 0), corner(1, 0, 0), u[0]);
+    let x10 = mix(corner(0, 1, 0), corner(1, 1, 0), u[0]);
+    let x01 = mix(corner(0, 0, 1), corner(1, 0, 1), u[0]);
+    let x11 = mix(corner(0, 1, 1), corner(1, 1, 1), u[0]);
+    mix(mix(x00, x10, u[1]), mix(x01, x11, u[1]), u[2]) * 1.6
 }
 
 /// GLSL `mat3(...) * p * 2.03` with the same column-major matrix.
@@ -127,8 +137,10 @@ fn ridged(mut p: V3, octaves: f32, gain: f32) -> f32 {
             break;
         }
         let w = (octaves - fi).clamp(0.0, 1.0);
-        let mut n = 1.0 - noise3(p).abs();
-        n *= n;
+        let v = noise3(p);
+        let mut r = 1.0 - (v * v + 0.02).sqrt();
+        r *= r;
+        let n = mix(r, 0.45 + 0.35 * v, smoothstep(2.5, 4.5, fi));
         sum += n * amp * prev * w;
         prev = (n * 1.6).clamp(0.0, 1.0);
         amp *= gain;
