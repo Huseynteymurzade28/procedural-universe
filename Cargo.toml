@@ -24,3 +24,6 @@ strip = true
 [profile.fast]
 inherits = "release"
 opt-level = 3
+
+[dev-dependencies]
+naga = { version = "30", features = ["glsl-in", "wgsl-in"] }
