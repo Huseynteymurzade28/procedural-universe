@@ -104,11 +104,15 @@ struct Options {
     seed: u64,
     audio: bool,
     scale: Option<f32>,
+    jumps: u64,
+    orbit: f64,
+    /// Save a screenshot after this many seconds, then quit.
+    capture: Option<(String, f32)>,
 }
 
 impl Options {
     fn parse() -> Self {
-        let mut o = Options { seed: DEFAULT_SEED, audio: true, scale: None };
+        let mut o = Options { seed: DEFAULT_SEED, audio: true, scale: None, jumps: 0, orbit: 2.8, capture: None };
         let mut args = std::env::args().skip(1);
         while let Some(a) = args.next() {
             match a.as_str() {
@@ -119,8 +123,17 @@ impl Options {
                 }
                 "--scale" => o.scale = args.next().and_then(|v| v.parse().ok()),
                 "--no-audio" => o.audio = false,
+                "--capture" => {
+                    let path = args.next().unwrap_or_else(|| "capture.ppm".into());
+                    let secs = args.next().and_then(|v| v.parse().ok()).unwrap_or(5.0);
+                    o.capture = Some((path, secs));
+                }
+                "--jump" => o.jumps = args.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+                "--orbit" => o.orbit = args.next().and_then(|v| v.parse().ok()).unwrap_or(2.8f64).max(1.01),
                 "--help" | "-h" => {
-                    println!("procedural-universe [--seed <hex|dec|text>] [--scale 0.25..1] [--no-audio]");
+                    println!(
+                        "procedural-universe [--seed <hex|dec|text>] [--jump <n>] [--orbit <radii>] [--scale 0.25..1] [--no-audio] [--capture <file.ppm> <secs>]"
+                    );
                     std::process::exit(0);
                 }
                 other => eprintln!("ignoring unknown argument {other}"),
@@ -166,6 +179,10 @@ struct State {
     transmission: Option<Transmission>,
     altitude: f64,
     speed: f64,
+    /// Arrival distance from planet centre, in planet radii.
+    orbit: f64,
+    capture: Option<(String, f32)>,
+    screenshots: u32,
     /// Dynamic resolution: adjust the internal render scale to hold ~60 FPS.
     auto_scale: bool,
     scale_timer: f64,
@@ -194,6 +211,9 @@ impl State {
             transmission: None,
             altitude: 0.0,
             speed: 0.0,
+            orbit: 2.8,
+            capture: None,
+            screenshots: 0,
             auto_scale,
             scale_timer: 0.0,
             scale_ceiling: 1.0,
@@ -211,7 +231,7 @@ impl State {
         let side = norm(cross(to_star, [0.0, 1.0, 0.0]));
         let dir = norm(add(mul(to_star, 0.55), add(mul(side, 0.8), [0.0, 0.25, 0.0])));
         let mut pos = planet.pos;
-        pos.translate(mul(dir, planet.radius * 2.8));
+        pos.translate(mul(dir, planet.radius * self.orbit));
         let up = norm(cross(side, dir));
         let fwd = norm(sub(mul(dir, -1.0), mul(side, 0.25)));
         self.camera = Camera::new(pos, Quat::look(fwd, up));
@@ -243,7 +263,7 @@ impl State {
         (self.key(pos) as i32 - self.key(neg) as i32) as f64
     }
 
-    fn frame(&mut self) {
+    fn frame(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f64().clamp(1e-4, 0.1);
         self.last_frame = now;
@@ -258,6 +278,27 @@ impl State {
         let uniforms = self.uniforms(&env);
         let time = self.time();
         self.renderer.render(&uniforms, &self.hud, time);
+
+        if let Some((path, at)) = &self.capture {
+            if time >= *at {
+                match self.renderer.capture(&uniforms, &self.hud, time, std::path::Path::new(path)) {
+                    Ok(()) => eprintln!("saved {path} ({:.0} fps)", self.fps),
+                    Err(e) => eprintln!("capture failed: {e}"),
+                }
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn screenshot(&mut self, env_time: f32) {
+        self.screenshots += 1;
+        let path = format!("universe-{:016x}-{}.ppm", self.seed, self.screenshots);
+        let env = Neighbourhood::scan(self.seed, &self.camera.pos);
+        let uniforms = self.uniforms(&env);
+        match self.renderer.capture(&uniforms, &self.hud, env_time, std::path::Path::new(&path)) {
+            Ok(()) => eprintln!("saved {path}"),
+            Err(e) => eprintln!("screenshot failed: {e}"),
+        }
     }
 
     fn adapt_resolution(&mut self, dt: f64) {
@@ -439,7 +480,7 @@ impl State {
         let help = &mut self.hud.panels[2];
         help.alpha = 0.75;
         help.lines = vec![if self.grabbed {
-            "WASD move  MOUSE look  Q/E roll  SPACE/C up-down  SHIFT boost  TAB jump  N new seed  H hud  M mute  [ ] res  F11  ESC".into()
+            "WASD move  MOUSE look  Q/E roll  SPACE/C up-down  SHIFT boost  TAB jump  N new seed  H hud  M mute  [ ] res  F11 full  F12 shot  ESC".into()
         } else {
             "CLICK to capture mouse  -  TAB jump  N new seed  H hud  M mute  F11 fullscreen  ESC quit".into()
         }];
@@ -547,6 +588,10 @@ impl State {
                 let s = self.renderer.render_scale() + 0.125;
                 self.renderer.set_render_scale(s);
             }
+            KeyCode::F12 => {
+                let t = self.time();
+                self.screenshot(t);
+            }
             KeyCode::F11 => {
                 let w = self.renderer.window();
                 let fs = if w.fullscreen().is_some() { None } else { Some(Fullscreen::Borderless(None)) };
@@ -614,7 +659,15 @@ impl ApplicationHandler for App {
         } else {
             None
         };
-        let state = State::new(renderer, audio, seed, self.options.scale.is_none());
+        let mut state = State::new(renderer, audio, seed, self.options.scale.is_none());
+        state.orbit = self.options.orbit;
+        let home = StarSystem::generate(seed, Sector::default()).expect("origin system");
+        state.arrive_at(&home, 0);
+        for _ in 0..self.options.jumps {
+            state.hyperjump();
+        }
+        state.orbit = 2.8;
+        state.capture = self.options.capture.clone();
         window.request_redraw();
         self.state = Some(state);
     }
@@ -639,7 +692,7 @@ impl ApplicationHandler for App {
                 state.set_grab(false);
             }
             WindowEvent::RedrawRequested => {
-                state.frame();
+                state.frame(event_loop);
                 state.renderer.window().request_redraw();
             }
             _ => {}

@@ -37,6 +37,10 @@ layout(set = 0, binding = 0) uniform Globals {
     vec4 u_body_light[MAX_BODIES]; // xyz: illuminating star relative to camera
 };
 
+layout(set = 0, binding = 1) uniform texture3D u_noise_tex;
+layout(set = 0, binding = 2) uniform sampler u_noise_smp;
+
+#define NOISE_SIZE 64.0
 #define PI 3.14159265
 #define CLASS_ARCTIC 3.0
 #define CLASS_VOLCANIC 4.0
@@ -63,29 +67,16 @@ vec3 hash33(ivec3 c) {
     return vec3(h >> uvec3(8u)) * (1.0 / 16777216.0);
 }
 
-vec3 grad(ivec3 c) {
-    return hash33(c) * 2.0 - 1.0;
-}
-
-// 3D gradient noise in roughly [-1, 1].
-float gnoise(vec3 p) {
+// Value noise from a small seeded 3D lattice texture (generated at startup,
+// never loaded from disk). The fractional coordinate is smoothed before the
+// hardware trilinear fetch, giving C1-continuous noise from one texture read
+// instead of eight hashed lattice corners. Range roughly [-1, 1].
+float noise3(vec3 p) {
     vec3 i = floor(p);
     vec3 f = p - i;
-    vec3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    ivec3 c = ivec3(i);
-    float n000 = dot(grad(c), f);
-    float n100 = dot(grad(c + ivec3(1, 0, 0)), f - vec3(1.0, 0.0, 0.0));
-    float n010 = dot(grad(c + ivec3(0, 1, 0)), f - vec3(0.0, 1.0, 0.0));
-    float n110 = dot(grad(c + ivec3(1, 1, 0)), f - vec3(1.0, 1.0, 0.0));
-    float n001 = dot(grad(c + ivec3(0, 0, 1)), f - vec3(0.0, 0.0, 1.0));
-    float n101 = dot(grad(c + ivec3(1, 0, 1)), f - vec3(1.0, 0.0, 1.0));
-    float n011 = dot(grad(c + ivec3(0, 1, 1)), f - vec3(0.0, 1.0, 1.0));
-    float n111 = dot(grad(c + ivec3(1, 1, 1)), f - vec3(1.0, 1.0, 1.0));
-    float x00 = mix(n000, n100, u.x);
-    float x10 = mix(n010, n110, u.x);
-    float x01 = mix(n001, n101, u.x);
-    float x11 = mix(n011, n111, u.x);
-    return mix(mix(x00, x10, u.y), mix(x01, x11, u.y), u.z) * 1.6;
+    f = f * f * (3.0 - 2.0 * f);
+    vec3 uv = (i + f + 0.5) * (1.0 / NOISE_SIZE);
+    return textureLod(sampler3D(u_noise_tex, u_noise_smp), uv, 0.0).r * 2.0 - 1.0;
 }
 
 // Octave rotation breaks up lattice-aligned artifacts.
@@ -107,7 +98,7 @@ float fbm(vec3 p, float octaves, float gain) {
             break;
         }
         float w = clamp(octaves - fi, 0.0, 1.0);
-        sum += gnoise(p) * amp * w;
+        sum += noise3(p) * amp * w;
         amp *= gain;
         p = octaveStep(p);
     }
@@ -126,7 +117,7 @@ float ridged(vec3 p, float octaves, float gain) {
             break;
         }
         float w = clamp(octaves - fi, 0.0, 1.0);
-        float n = 1.0 - abs(gnoise(p));
+        float n = 1.0 - abs(noise3(p));
         n = n * n;
         sum += n * amp * prev * w;
         prev = clamp(n * 1.6, 0.0, 1.0);
@@ -175,9 +166,10 @@ float craters(vec3 p) {
 // Normalised terrain height at unit direction `n` (roughly [-1.2, 1.5]).
 float heightAt(vec3 n, float octaves) {
     vec3 q = n * 2.0 + u_noise.xyz;
-    vec3 w = vec3(gnoise(q * 1.7),
-                  gnoise(q * 1.7 + vec3(5.2, 1.3, 7.1)),
-                  gnoise(q * 1.7 + vec3(2.9, 8.3, 3.7)));
+    vec3 q0 = q;
+    vec3 w = vec3(noise3(q * 1.7),
+                  noise3(q * 1.7 + vec3(5.2, 1.3, 7.1)),
+                  noise3(q * 1.7 + vec3(2.9, 8.3, 3.7)));
     q += w * u_shape.y * 0.5;
 
     float continents = fbm(q, 5.0, 0.5) * 1.7;
@@ -186,9 +178,9 @@ float heightAt(vec3 n, float octaves) {
     float h = continents * 0.55 + mountains * mix(0.12, 0.85, mask) - 0.18;
 
     if (u_shape.x > 0.01) {
-        h += craters(q * 5.0) * u_shape.x * 0.35;
+        h += craters(q0 * 5.0) * u_shape.x * 0.35;
         if (octaves > 6.0) {
-            h += craters(q * 17.0 + 31.0) * u_shape.x * 0.12;
+            h += craters(q0 * 17.0 + 31.0) * u_shape.x * 0.12;
         }
     }
     return clamp(h, -1.4, 1.5);
@@ -213,12 +205,16 @@ float sdTerrain(vec3 p, float octaves) {
     return r - planetRadius() - terrainAmp() * h;
 }
 
-vec3 terrainNormal(vec3 p, float octaves, float eps) {
-    vec2 k = vec2(1.0, -1.0);
-    return normalize(k.xyy * sdTerrain(p + k.xyy * eps, octaves) +
-                     k.yyx * sdTerrain(p + k.yyx * eps, octaves) +
-                     k.yxy * sdTerrain(p + k.yxy * eps, octaves) +
-                     k.xxx * sdTerrain(p + k.xxx * eps, octaves));
+// Surface normal from the height field: two extra height samples along the
+// tangent plane (h0 is already known from shading).
+vec3 terrainNormal(vec3 up, float h0, float octaves, float eps) {
+    vec3 t1 = normalize(cross(up, abs(up.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
+    vec3 t2 = cross(up, t1);
+    float a = eps / planetRadius();
+    float h1 = heightAt(normalize(up + t1 * a), octaves);
+    float h2 = heightAt(normalize(up + t2 * a), octaves);
+    float k = terrainAmp() / eps;
+    return normalize(up - t1 * (h1 - h0) * k - t2 * (h2 - h0) * k);
 }
 
 // Ray/sphere intersection: (near, far), or (-1, -1) on a miss.
@@ -375,11 +371,11 @@ vec3 shadeLand(vec3 p, vec3 rd, vec3 L, vec3 sun, float pixAngle, float t) {
     vec3 up = p / r;
     float oct = lodOctaves(t, pixAngle);
     float h = heightAt(up, oct);
-    vec3 nrm = terrainNormal(p, oct, max(t * pixAngle, 0.002));
+    vec3 nrm = terrainNormal(up, h, oct, max(t * pixAngle, 0.002));
     float slope = dot(nrm, up);
     float klass = planetClass();
 
-    float band = gnoise(up * 60.0 + h * 8.0) * 0.5 + gnoise(up * 400.0) * 0.15;
+    float band = noise3(up * 60.0 + h * 8.0) * 0.5 + noise3(up * 400.0) * 0.15;
     float sea = hasOcean() ? u_terrain.y : -1.2;
     vec3 c = u_strata[1].rgb;
     c = mix(u_strata[0].rgb, c, smoothstep(sea + 0.02, sea + 0.09, h + band * 0.03));
@@ -413,7 +409,7 @@ vec3 shadeLand(vec3 p, vec3 rd, vec3 L, vec3 sun, float pixAngle, float t) {
 
     // Volcanic worlds glow through cracks in their crust.
     if (klass == CLASS_VOLCANIC) {
-        float crack = 1.0 - abs(gnoise(up * 90.0 + u_noise.xyz));
+        float crack = 1.0 - abs(noise3(up * 90.0 + u_noise.xyz));
         crack = smoothstep(0.93, 0.99, crack) * smoothstep(0.6, 0.1, h);
         col += u_ocean.rgb * crack * 3.0;
     }
@@ -432,7 +428,7 @@ vec3 shadeOcean(vec3 p, vec3 rd, vec3 L, vec3 sun, float t) {
         // Lava sea: emissive with a slowly churning crust.
         float crust = fbm(up * 120.0 + vec3(0.0, time * 0.01, 0.0), 4.0, 0.55);
         float glow = smoothstep(0.25, -0.2, crust);
-        float flicker = 0.8 + 0.2 * gnoise(up * 30.0 + time * 0.2);
+        float flicker = 0.8 + 0.2 * noise3(up * 30.0 + time * 0.2);
         return mix(vec3(0.04, 0.03, 0.03) * (sunLight * max(dot(up, L), 0.0) + amb),
                    u_ocean.rgb * 4.0 * flicker, glow);
     }
@@ -440,15 +436,15 @@ vec3 shadeOcean(vec3 p, vec3 rd, vec3 L, vec3 sun, float t) {
     // Small analytic waves (fade out with distance to prevent shimmering).
     float waveFade = exp(-t / (planetRadius() * 0.08));
     vec3 wp = up * planetRadius() * 0.4;
-    vec3 wn = vec3(gnoise(wp + vec3(time * 0.4, 0.0, 0.0)),
-                   gnoise(wp + vec3(0.0, time * 0.35, 11.0)),
-                   gnoise(wp + vec3(7.0, 0.0, time * 0.3)));
+    vec3 wn = vec3(noise3(wp + vec3(time * 0.4, 0.0, 0.0)),
+                   noise3(wp + vec3(0.0, time * 0.35, 11.0)),
+                   noise3(wp + vec3(7.0, 0.0, time * 0.3)));
     float waveAmp = planetClass() == CLASS_ARCTIC ? 0.0 : 0.12;
     vec3 nrm = normalize(up + (wn - up * dot(wn, up)) * waveAmp * waveFade);
 
     if (planetClass() == CLASS_ARCTIC) {
         // Frozen sea: rough pale ice with pressure ridges.
-        float ridge = 1.0 - abs(gnoise(up * 300.0));
+        float ridge = 1.0 - abs(noise3(up * 300.0));
         vec3 ice = u_ocean.rgb * (0.85 + 0.15 * ridge);
         return ice * (sunLight * max(dot(nrm, L), 0.0) + amb);
     }

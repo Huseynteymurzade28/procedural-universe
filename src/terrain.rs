@@ -1,8 +1,11 @@
 //! CPU mirror of the shader's terrain height function (`heightAt` in
 //! `shaders/universe.frag`). Used for altitude readout, speed scaling and
-//! ground collision. The integer hash is bit-identical to the GPU version.
+//! ground collision. Noise reads the same lattice the GPU samples and the
+//! crater hash is bit-identical to the shader's.
 
-use crate::seed::Planet;
+use std::sync::OnceLock;
+
+use crate::seed::{Planet, Rng};
 
 type V3 = [f32; 3];
 
@@ -57,20 +60,39 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn gnoise(p: V3) -> f32 {
-    let i = [p[0].floor(), p[1].floor(), p[2].floor()];
-    let f = [p[0] - i[0], p[1] - i[1], p[2] - i[2]];
-    let u = f.map(|f| f * f * f * (f * (f * 6.0 - 15.0) + 10.0));
+/// Edge length of the periodic noise lattice shared with the GPU.
+pub const NOISE_SIZE: usize = 64;
+const NOISE_SEED: u64 = 0x0153_EED0_F0A1_5E00;
+
+/// The seeded lattice values (one byte per cell). Uploaded to the GPU as an
+/// R8 3D texture; sampled identically here.
+pub fn noise_table() -> &'static [u8] {
+    static TABLE: OnceLock<Vec<u8>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut rng = Rng::new(NOISE_SEED);
+        (0..NOISE_SIZE * NOISE_SIZE * NOISE_SIZE).map(|_| (rng.next_u64() >> 56) as u8).collect()
+    })
+}
+
+#[inline]
+fn lattice(t: &[u8], x: i32, y: i32, z: i32) -> f32 {
+    let m = NOISE_SIZE as i32 - 1;
+    let i = ((z & m) as usize * NOISE_SIZE + (y & m) as usize) * NOISE_SIZE + (x & m) as usize;
+    t[i] as f32 / 255.0
+}
+
+/// Mirror of `noise3` in the shader: smoothed trilinear value noise.
+fn noise3(p: V3) -> f32 {
+    let t = noise_table();
+    let i = p.map(f32::floor);
+    let f = [p[0] - i[0], p[1] - i[1], p[2] - i[2]].map(|f| f * f * (3.0 - 2.0 * f));
     let c = [i[0] as i32, i[1] as i32, i[2] as i32];
-    let corner = |dx: i32, dy: i32, dz: i32| {
-        let g = hash33([c[0] + dx, c[1] + dy, c[2] + dz]).map(|v| v * 2.0 - 1.0);
-        dot(g, [f[0] - dx as f32, f[1] - dy as f32, f[2] - dz as f32])
-    };
-    let x00 = mix(corner(0, 0, 0), corner(1, 0, 0), u[0]);
-    let x10 = mix(corner(0, 1, 0), corner(1, 1, 0), u[0]);
-    let x01 = mix(corner(0, 0, 1), corner(1, 0, 1), u[0]);
-    let x11 = mix(corner(0, 1, 1), corner(1, 1, 1), u[0]);
-    mix(mix(x00, x10, u[1]), mix(x01, x11, u[1]), u[2]) * 1.6
+    let v = |dx: i32, dy: i32, dz: i32| lattice(t, c[0] + dx, c[1] + dy, c[2] + dz);
+    let x00 = mix(v(0, 0, 0), v(1, 0, 0), f[0]);
+    let x10 = mix(v(0, 1, 0), v(1, 1, 0), f[0]);
+    let x01 = mix(v(0, 0, 1), v(1, 0, 1), f[0]);
+    let x11 = mix(v(0, 1, 1), v(1, 1, 1), f[0]);
+    mix(mix(x00, x10, f[1]), mix(x01, x11, f[1]), f[2]) * 2.0 - 1.0
 }
 
 /// GLSL `mat3(...) * p * 2.03` with the same column-major matrix.
@@ -90,7 +112,7 @@ fn fbm(mut p: V3, octaves: f32, gain: f32) -> f32 {
             break;
         }
         let w = (octaves - fi).clamp(0.0, 1.0);
-        sum += gnoise(p) * amp * w;
+        sum += noise3(p) * amp * w;
         amp *= gain;
         p = octave_step(p);
     }
@@ -105,7 +127,7 @@ fn ridged(mut p: V3, octaves: f32, gain: f32) -> f32 {
             break;
         }
         let w = (octaves - fi).clamp(0.0, 1.0);
-        let mut n = 1.0 - gnoise(p).abs();
+        let mut n = 1.0 - noise3(p).abs();
         n *= n;
         sum += n * amp * prev * w;
         prev = (n * 1.6).clamp(0.0, 1.0);
@@ -155,11 +177,12 @@ fn craters(p: V3) -> f32 {
 /// Normalised terrain height at unit direction `n` (planet-local).
 pub fn height_at(planet: &Planet, n: V3, octaves: f32) -> f32 {
     let mut q = add(scale(n, 2.0), planet.noise_offset);
+    let q0 = q;
     let q17 = scale(q, 1.7);
     let w = [
-        gnoise(q17),
-        gnoise(add(q17, [5.2, 1.3, 7.1])),
-        gnoise(add(q17, [2.9, 8.3, 3.7])),
+        noise3(q17),
+        noise3(add(q17, [5.2, 1.3, 7.1])),
+        noise3(add(q17, [2.9, 8.3, 3.7])),
     ];
     q = add(q, scale(w, planet.warp * 0.5));
 
@@ -169,9 +192,9 @@ pub fn height_at(planet: &Planet, n: V3, octaves: f32) -> f32 {
     let mut h = continents * 0.55 + mountains * mix(0.12, 0.85, mask) - 0.18;
 
     if planet.crater_strength > 0.01 {
-        h += craters(scale(q, 5.0)) * planet.crater_strength * 0.35;
+        h += craters(scale(q0, 5.0)) * planet.crater_strength * 0.35;
         if octaves > 6.0 {
-            h += craters(add(scale(q, 17.0), [31.0; 3])) * planet.crater_strength * 0.12;
+            h += craters(add(scale(q0, 17.0), [31.0; 3])) * planet.crater_strength * 0.12;
         }
     }
     h.clamp(-1.4, 1.5)

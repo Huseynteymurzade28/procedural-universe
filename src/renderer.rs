@@ -9,6 +9,7 @@ use bytemuck::{Pod, Zeroable};
 use winit::window::Window;
 
 use crate::hud::{self, Anchor, Hud, PANELS};
+use crate::terrain;
 
 pub const MAX_BODIES: usize = 32;
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -81,6 +82,9 @@ pub struct Renderer {
     internal_size: (u32, u32),
     font_len: usize,
     text_scratch: Vec<u32>,
+    /// Lazily created composite pipeline targeting RGBA8 for screenshots.
+    capture_pipeline: Option<wgpu::RenderPipeline>,
+    vs_module: wgpu::ShaderModule,
 }
 
 impl Renderer {
@@ -158,21 +162,53 @@ impl Renderer {
         });
         let scene_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scene layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let noise_view = create_noise_volume(&device, &queue);
+        let noise_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("noise sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
         });
         let scene_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("scene bind group"),
             layout: &scene_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: scene_buffer.as_entire_binding() }],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: scene_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&noise_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&noise_sampler) },
+            ],
         });
         let scene_pipeline = fullscreen_pipeline(
             &device,
@@ -291,6 +327,8 @@ impl Renderer {
             internal_size,
             font_len,
             text_scratch: Vec::with_capacity(TEXT_CAPACITY),
+            capture_pipeline: None,
+            vs_module,
         }
     }
 
@@ -352,8 +390,18 @@ impl Renderer {
             _ => return,
         };
 
+        self.upload(scene, hud, time, self.encode_srgb);
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        self.encode(&mut encoder, &view, &self.composite_pipeline);
+        self.queue.submit([encoder.finish()]);
+        self.window.pre_present_notify();
+        self.queue.present(frame);
+    }
+
+    fn upload(&mut self, scene: &SceneUniforms, hud: &Hud, time: f32, encode_srgb: bool) {
         self.queue.write_buffer(&self.scene_buffer, 0, bytemuck::bytes_of(scene));
-        let composite = self.layout_hud(hud, time);
+        let composite = self.layout_hud(hud, time, encode_srgb);
         self.queue.write_buffer(&self.composite_buffer, 0, bytemuck::bytes_of(&composite));
         if !self.text_scratch.is_empty() {
             self.queue.write_buffer(
@@ -362,32 +410,98 @@ impl Renderer {
                 bytemuck::cast_slice(&self.text_scratch),
             );
         }
+    }
 
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+    fn encode(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, composite: &wgpu::RenderPipeline) {
         {
-            let mut pass = begin_pass(&mut encoder, &self.hdr_view, "scene pass");
+            let mut pass = begin_pass(encoder, &self.hdr_view, "scene pass");
             pass.set_pipeline(&self.scene_pipeline);
             pass.set_bind_group(0, &self.scene_bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
-        {
-            let mut pass = begin_pass(&mut encoder, &view, "composite pass");
-            pass.set_pipeline(&self.composite_pipeline);
-            pass.set_bind_group(0, &self.composite_bind_group, &[]);
-            pass.draw(0..3, 0..1);
+        let mut pass = begin_pass(encoder, target, "composite pass");
+        pass.set_pipeline(composite);
+        pass.set_bind_group(0, &self.composite_bind_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// Render one frame offscreen at window size and save it as a binary PPM
+    /// (no image crates needed).
+    pub fn capture(&mut self, scene: &SceneUniforms, hud: &Hud, time: f32, path: &std::path::Path) -> std::io::Result<()> {
+        const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+        if self.capture_pipeline.is_none() {
+            let layout = &self.composite_layout;
+            self.capture_pipeline = Some(fullscreen_pipeline(
+                &self.device,
+                "capture",
+                layout,
+                &self.vs_module,
+                &self.vs_module,
+                "fs_composite",
+                FORMAT,
+            ));
         }
+        let (w, h) = (self.config.width, self.config.height);
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("capture"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let row = (w * 4).div_ceil(256) * 256;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("capture readback"),
+            size: (row * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        self.upload(scene, hud, time, true);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("capture") });
+        let pipeline = self.capture_pipeline.as_ref().expect("capture pipeline");
+        self.encode(&mut encoder, &view, pipeline);
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) },
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
         self.queue.submit([encoder.finish()]);
-        self.window.pre_present_notify();
-        self.queue.present(frame);
+
+        buffer.map_async(wgpu::MapMode::Read, .., |_| {});
+        self.device
+            .poll(wgpu::PollType::Wait { submission_index: None, timeout: None })
+            .map_err(std::io::Error::other)?;
+        let data = buffer.get_mapped_range(..).map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+        ppm.reserve((w * h * 3) as usize);
+        for y in 0..h {
+            let start = (y * row) as usize;
+            for px in data[start..start + (w * 4) as usize].chunks_exact(4) {
+                ppm.extend_from_slice(&px[..3]);
+            }
+        }
+        std::fs::write(path, ppm)
     }
 
     /// Place HUD panels on screen and pack their text after the font table.
-    fn layout_hud(&mut self, hud: &Hud, time: f32) -> CompositeUniforms {
+    fn layout_hud(&mut self, hud: &Hud, time: f32, encode_srgb: bool) -> CompositeUniforms {
         let (w, h) = (self.config.width as f32, self.config.height as f32);
         let base = (h / 540.0).round().max(1.0);
         let mut out = CompositeUniforms {
-            screen: [w, h, if self.encode_srgb { 1.0 } else { 0.0 }, time],
+            screen: [w, h, if encode_srgb { 1.0 } else { 0.0 }, time],
             ..Default::default()
         };
         self.text_scratch.clear();
@@ -436,6 +550,34 @@ fn create_hdr(device: &wgpu::Device, (w, h): (u32, u32)) -> wgpu::TextureView {
             view_formats: &[],
         })
         .create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+/// Upload the seeded noise lattice as a 3D texture (generated in memory).
+fn create_noise_volume(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
+    let n = terrain::NOISE_SIZE as u32;
+    let size = wgpu::Extent3d { width: n, height: n, depth_or_array_layers: n };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("noise volume"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        terrain::noise_table(),
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(n), rows_per_image: Some(n) },
+        size,
+    );
+    texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
 fn composite_bind_group(
