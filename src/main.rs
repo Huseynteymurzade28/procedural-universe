@@ -108,11 +108,13 @@ struct Options {
     orbit: f64,
     /// Save a screenshot after this many seconds, then quit.
     capture: Option<(String, f32)>,
+    capture_size: Option<(u32, u32)>,
+    hud: bool,
 }
 
 impl Options {
     fn parse() -> Self {
-        let mut o = Options { seed: DEFAULT_SEED, audio: true, scale: None, jumps: 0, orbit: 2.8, capture: None };
+        let mut o = Options { seed: DEFAULT_SEED, audio: true, scale: None, jumps: 0, orbit: 2.8, capture: None, capture_size: None, hud: true };
         let mut args = std::env::args().skip(1);
         while let Some(a) = args.next() {
             match a.as_str() {
@@ -128,11 +130,18 @@ impl Options {
                     let secs = args.next().and_then(|v| v.parse().ok()).unwrap_or(5.0);
                     o.capture = Some((path, secs));
                 }
+                "--capture-size" => {
+                    o.capture_size = args.next().and_then(|v| {
+                        let (w, h) = v.split_once('x')?;
+                        Some((w.parse().ok()?, h.parse().ok()?))
+                    });
+                }
+                "--no-hud" => o.hud = false,
                 "--jump" => o.jumps = args.next().and_then(|v| v.parse().ok()).unwrap_or(0),
                 "--orbit" => o.orbit = args.next().and_then(|v| v.parse().ok()).unwrap_or(2.8f64).max(1.01),
                 "--help" | "-h" => {
                     println!(
-                        "procedural-universe [--seed <hex|dec|text>] [--jump <n>] [--orbit <radii>] [--scale 0.25..1] [--no-audio] [--capture <file.ppm> <secs>]"
+                        "procedural-universe [--seed <hex|dec|text>] [--jump <n>] [--orbit <radii>] [--scale 0.25..1] [--no-audio] [--capture <file.ppm> <secs>] [--capture-size WxH] [--no-hud]"
                     );
                     std::process::exit(0);
                 }
@@ -182,6 +191,7 @@ struct State {
     /// Arrival distance from planet centre, in planet radii.
     orbit: f64,
     capture: Option<(String, f32)>,
+    capture_size: Option<(u32, u32)>,
     screenshots: u32,
     /// Dynamic resolution: adjust the internal render scale to hold ~60 FPS.
     auto_scale: bool,
@@ -213,6 +223,7 @@ impl State {
             speed: 0.0,
             orbit: 2.8,
             capture: None,
+            capture_size: None,
             screenshots: 0,
             auto_scale,
             scale_timer: 0.0,
@@ -292,7 +303,14 @@ impl State {
         let time = self.time();
         let Some((path, at)) = self.capture.clone() else { return };
         if time < at {
+            // Keep world state (e.g. the transmission timer) running even if
+            // a hidden window receives no redraws.
+            let env = Neighbourhood::scan(self.seed, &self.camera.pos);
+            self.update_world_feedback(&env);
             return;
+        }
+        if let Some((w, h)) = self.capture_size {
+            self.renderer.prepare_offscreen(w, h);
         }
         let env = Neighbourhood::scan(self.seed, &self.camera.pos);
         self.update_world_feedback(&env);
@@ -684,6 +702,8 @@ impl ApplicationHandler for App {
         }
         state.orbit = 2.8;
         state.capture = self.options.capture.clone();
+        state.capture_size = self.options.capture_size;
+        state.hud.visible = self.options.hud;
         window.request_redraw();
         self.state = Some(state);
     }

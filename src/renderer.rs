@@ -358,6 +358,15 @@ impl Renderer {
         }
     }
 
+    /// Switch to offscreen-only rendering at an exact size and full scale
+    /// (used by `--capture-size`; the window surface is no longer drawn).
+    pub fn prepare_offscreen(&mut self, width: u32, height: u32) {
+        self.config.width = width.max(1);
+        self.config.height = height.max(1);
+        self.render_scale = 1.0;
+        self.rebuild_target();
+    }
+
     /// Resolution the scene shader runs at.
     pub fn internal_size(&self) -> (u32, u32) {
         self.internal_size

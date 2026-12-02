@@ -429,8 +429,11 @@ vec3 shadeLand(vec3 p, vec3 rd, vec3 L, vec3 sun, float pixAngle, float t) {
     // Volcanic worlds glow through cracks in their crust.
     if (klass == CLASS_VOLCANIC) {
         float crack = 1.0 - abs(noise3(up * 90.0 + u_noise.xyz));
-        crack = smoothstep(0.955, 0.995, crack) * smoothstep(0.6, 0.1, h);
-        col += u_ocean.rgb * crack * 3.0;
+        float lowland = smoothstep(0.6, 0.1, h);
+        crack = smoothstep(0.955, 0.995, crack) * lowland;
+        // Thin cracks alias into speckle from afar: fade them into an even glow.
+        float near = smoothstep(planetRadius() * 0.5, planetRadius() * 0.1, t);
+        col += u_ocean.rgb * mix(0.06 * lowland, crack, near) * 3.0;
     }
     return col;
 }

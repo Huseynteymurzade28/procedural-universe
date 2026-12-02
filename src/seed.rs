@@ -431,7 +431,7 @@ impl Planet {
             _ => rng.rangef(0.0, 0.15),
         } / (1.0 + pressure);
 
-        let atmo_density = if pressure < 0.05 { pressure * 4.0 } else { (pressure.ln_1p() * 0.9).min(2.5) };
+        let atmo_density = if pressure < 0.05 { pressure * 4.0 } else { (pressure.ln_1p() * 0.8).min(1.2) };
         let atmo_height = rng.rangef(0.06, 0.11) * (1.0 + 0.25 * pressure.min(4.0)) / gravity.max(0.5).sqrt();
 
         // Rayleigh scattering: physical lambda^-4 law blended with a tint from
